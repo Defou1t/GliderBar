@@ -14,7 +14,7 @@ local addon = {
     name = "Glider Bar",
     author = "Ako/Defou1t",
     desc = "Hotbar of gliders: scroll over it to wear another glider.",
-    version = "1.3.0"
+    version = "1.3.1"
 }
 
 -- Kept at the Addon root, so replacing this folder never loses the setup.
