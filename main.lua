@@ -14,7 +14,7 @@ local addon = {
     name = "Glider Bar",
     author = "Ako/Defou1t",
     desc = "Hotbar of gliders: scroll over it to wear another glider.",
-    version = "1.3.1"
+    version = "1.4.0"
 }
 
 -- Kept at the Addon root, so replacing this folder never loses the setup.
@@ -43,6 +43,7 @@ local C = {
     CD_GUESS_MS = 4000,    -- countdown when the client gives no time left
     FAST_SYNC_MS = 200,    -- read 5 times a second while it runs
     KEY_NOTE_MS = 3000,
+    AUTO_WEAR_MS = 15000,  -- nothing on the back this long: put a glider on, then retry as often
 }
 local WHEEL_KEYS = {"off", "shift", "ctrl", "alt"}
 local KEY_TITLES = {shift = "Shift", ctrl = "Ctrl", alt = "Alt", off = "off"}
@@ -59,6 +60,7 @@ local state = {
     compact = false,
     wheelKey = "off",      -- held with the wheel anywhere: shift / ctrl / alt / off (only over the bar)
     showName = true,       -- the glider name under the bar
+    autoWear = true,       -- an empty back gets the shown glider again
     x = 900,
     y = 900,
 }
@@ -69,6 +71,7 @@ local dirty, saveAtMs = false, nil
 local pending = nil        -- {index, ms, since} glider to put on
 local wornName, wornId = nil, nil
 local lastSyncMs = -100000
+local autoAtMs, autoTries = nil, 0  -- next automatic try; nil while something is on the back
 local heights = {}         -- recent {ms, z} of the player
 local alive = true
 local instanceId = ""
@@ -135,6 +138,7 @@ local function load()
     if loaded.shiftWheel == false then state.wheelKey = "off" end
     if KEY_TITLES[tostring(loaded.wheelKey)] then state.wheelKey = tostring(loaded.wheelKey) end
     if loaded.showName == false then state.showName = false end
+    if loaded.autoWear == false then state.autoWear = false end
     for _, key in ipairs({"x", "y"}) do
         if tonumber(loaded[key]) then state[key] = tonumber(loaded[key]) end
     end
@@ -171,11 +175,13 @@ local function pickedBagItem()
 end
 
 -- What is on your back now: name and item type (when the client gives it).
+-- The third value is true when the client could not be asked at all.
 local function readWorn()
     local slot = EQUIP_SLOT and EQUIP_SLOT.BACKPACK
-    if not slot then return nil, nil end
+    if not slot then return nil, nil, true end
     local ok, info = pcall(function() return api.Equipment:GetEquippedItemTooltipInfo(slot) end)
-    if not ok or type(info) ~= "table" or type(info.name) ~= "string" or info.name == "" then return nil, nil end
+    if not ok then return nil, nil, true end
+    if type(info) ~= "table" or type(info.name) ~= "string" or info.name == "" then return nil, nil end
     local id = tonumber(info.itemType) or tonumber(info.itemTypeId) or tonumber(info.type)
     return info.name, id and tostring(id) or nil
 end
@@ -318,6 +324,39 @@ local function equipPending(ms)
     if not ok then log("Equip failed: " .. tostring(err)) end
     -- Checked again after the sync shows what is worn; retried until GIVE_UP_MS.
     pending.ms = ms + 1200
+end
+
+-- The glider sometimes comes off by itself (after a pack, for one) and stays
+-- off. With nothing on the back for 15 s the shown glider is put on again, or
+-- the first other one of the bar that is in the bag; one try every 15 s.
+local function autoWear(ms)
+    if not state.autoWear or pending or not autoAtMs or ms < autoAtMs then return end
+    if not steady(ms) then return end
+    -- Asked again right before: a pack may have been picked up since the last sync.
+    local name, _, failed = readWorn()
+    if name or failed then
+        autoAtMs = nil
+        return
+    end
+    autoAtMs = ms + C.AUTO_WEAR_MS
+    autoTries = autoTries + 1
+    local slot = state.slots[state.selected]
+    local bagSlot = slot and findInBag(slot.id)
+    for index = 1, C.MAX_SLOTS do
+        if bagSlot then break end
+        slot = state.slots[index]
+        bagSlot = slot and findInBag(slot.id)
+    end
+    -- Only the first tries go to the journal, so it is not filled with them.
+    if not bagSlot then
+        if autoTries == 1 then note("back empty: no glider of the bar is in the bag") end
+        return
+    end
+    local ok, err = pcall(function() api.Bag:EquipBagItem(bagSlot, false) end)
+    if autoTries <= 3 or not ok then
+        note("back empty, try " .. autoTries .. ": EquipBagItem(" .. bagSlot .. ") for " .. slot.name
+            .. (ok and "" or (" failed: " .. tostring(err))))
+    end
 end
 
 local function setSlot(index, info)
@@ -596,10 +635,11 @@ local function refreshSettings()
     end
     s.viewBtn:SetText(state.compact and "View: one cell" or "View: full bar")
     s.nameBtn:SetText(state.showName and "Glider name: On" or "Glider name: Off")
+    s.autoBtn:SetText(state.autoWear and "Empty back: put the glider on (every 15 s): On" or "Empty back: put the glider on (every 15 s): Off")
     s.moveLabel:SetText("Move the bar: " .. (state.wheelKey == "ctrl" and "Shift" or "Ctrl") .. " + drag it.")
 end
 
-local SETTINGS_W, SETTINGS_H = 440, 340
+local SETTINGS_W, SETTINGS_H = 440, 374
 
 local function createSettings()
     local win = api.Interface:CreateEmptyWindow("glider_bar_settings" .. idSuffix, "UIParent")
@@ -642,8 +682,13 @@ local function createSettings()
         refreshSettings()
         refresh()
     end)
-    s.moveLabel = makeLabel(win, "glider_bar_set_move" .. idSuffix, "", 16, 290, SETTINGS_W - 32, 18, 13)
-    makeLabel(win, "glider_bar_set_slots" .. idSuffix, "Drag gliders from the bag onto the bar; right-click a slot removes it.", 16, 310, SETTINGS_W - 32, 18, 12)
+    s.autoBtn = makeButton(win, "glider_bar_set_auto" .. idSuffix, "", 16, 284, SETTINGS_W - 32, 28, function()
+        state.autoWear = not state.autoWear
+        saveLater()
+        refreshSettings()
+    end)
+    s.moveLabel = makeLabel(win, "glider_bar_set_move" .. idSuffix, "", 16, 324, SETTINGS_W - 32, 18, 13)
+    makeLabel(win, "glider_bar_set_slots" .. idSuffix, "Drag gliders from the bag onto the bar; right-click a slot removes it.", 16, 344, SETTINGS_W - 32, 18, 12)
     win:Show(false)
 end
 
@@ -663,7 +708,12 @@ local function onUpdate()
     updateCatcher()
     if ms - lastSyncMs >= ((cool or pending) and C.FAST_SYNC_MS or C.SYNC_MS) then
         lastSyncMs = ms
-        local name, id = readWorn()
+        local name, id, failed = readWorn()
+        if name or failed then
+            autoAtMs, autoTries = nil, 0
+        elseif not autoAtMs then
+            autoAtMs = ms + C.AUTO_WEAR_MS
+        end
         local cd = gliderCooldown()
         if name ~= wornName or id ~= wornId then
             note("worn: " .. tostring(name) .. " id " .. tostring(id))
@@ -703,7 +753,7 @@ local function onUpdate()
             refresh()
         end
     end
-    if pending then equipPending(ms) end
+    if pending then equipPending(ms) else autoWear(ms) end
     if dirty and saveAtMs and ms >= saveAtMs then writeNow() end
     if alive and debugDirty and ms - debugWriteMs >= 3000 then
         debugDirty, debugWriteMs = false, ms
